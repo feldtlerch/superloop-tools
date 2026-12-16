@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Add a host `agy` lane driver with durable NDJSON prompt input, isolated CLI home, stream result evidence and owner-side `driver-host` selection. Compatibility: boxed launch remains limited to its existing vendor backends, and host settings may now name `backend_argv.agy`.
+
 ## [0.23.0] - 2026-12-18
 
 ### Changed
