@@ -2945,6 +2945,24 @@ fn undeclared_child_status_is_mapped_to_shared_failure() {
     assert_eq!(normalize(&harness, &run_dir, &result.stdout), expected);
 }
 
+/// A zero-exit failed turn retains its terminal failure verdict.
+/// ´claim:codexlane:zero-exit-failed-turn-retains-failure-verdict´
+/// ´test:integration:zero-exit-failed-turn-retains-failure-verdict´
+#[test]
+fn zero_exit_failed_turn_retains_failure_verdict() {
+    let harness = Harness::new("zero-terminal-error");
+    let run_dir = harness.run_dir("lane");
+    let mut command = harness.command();
+    command.env("ORACLE_MODE", "zero-terminal-error");
+    let result = output(
+        &mut command,
+        &[OsStr::new("-t"), OsStr::new("60"), OsStr::new("prompt")],
+    );
+    assert_eq!(result.status.code(), Some(1));
+    let expected = b"RUN-REPORT lane=lane exit=1 wall=Ns budget=60s verdict=FAILED dir=$RUN_DIR\n";
+    assert_eq!(normalize(&harness, &run_dir, &result.stdout), expected);
+}
+
 /// Two fresh launches under the pinned UTC stamp own separate evidence.
 /// ´test:integration:two-codex-fresh-launches-in-one-second-own-separate-runs´
 #[test]
