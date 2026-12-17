@@ -2424,6 +2424,15 @@ fn execute_with_clock(
         }
         break;
     }
+    let step_region = step_events(&run_dir, Some(backend));
+    if matches!(&child_result, Ok(ChildResult::Natural(exit)) if exit.success())
+        && let Some(result) = step_region
+            .as_deref()
+            .and_then(|events| backend.terminal_result(events))
+        && result.is_error()
+    {
+        child_result = Ok(ChildResult::Terminal(result));
+    }
     if capacity_seen {
         let result = if matches!(&child_result, Ok(ChildResult::Natural(status)) if status.success())
         {
@@ -2471,15 +2480,6 @@ fn execute_with_clock(
     // Only the step's own region can speak for this step: an earlier step's
     // refusal is not this one's, and a whole cumulative transcript would
     // supply one.
-    let step_region = step_events(&run_dir, Some(backend));
-    if matches!(&child_result, Ok(ChildResult::Natural(exit)) if exit.success())
-        && let Some(result) = step_region
-            .as_deref()
-            .and_then(|events| backend.terminal_result(events))
-        && result.is_error()
-    {
-        child_result = Ok(ChildResult::Terminal(result));
-    }
     let policy_refusal = (matches!(&child_result, Ok(ChildResult::Natural(exit)) if exit.success())
         || matches!(&child_result, Ok(ChildResult::Terminal(result)) if !result.is_error()))
     .then(|| backend.stream_policy_refusal(&effective, step_region.as_deref().unwrap_or_default()))

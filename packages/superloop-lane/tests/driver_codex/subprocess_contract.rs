@@ -1901,6 +1901,54 @@ fn model_capacity_retries_and_records_each_attempt_before_success() {
 }
 
 /// # Panics
+/// Panics if a zero-exit terminal error is recorded as completed after capacity retry.
+/// ´test:integration:capacity-retry-terminal-error-records-failure´
+#[test]
+fn capacity_retry_terminal_error_records_failure() {
+    let harness = Harness::new("capacity-terminal-error");
+    let run_dir = harness.run_dir("lane");
+    let result = output(
+        harness
+            .command()
+            .env("ORACLE_MODE", "capacity-then-terminal-error")
+            .env("ORACLE_CAPACITY_MARKER", run_dir.join("capacity-marker")),
+        &[
+            OsStr::new("-t"),
+            OsStr::new("600"),
+            OsStr::new("saved message"),
+        ],
+    );
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+    let record =
+        fs::read_to_string(run_dir.join("capacity-attempts.txt")).expect("capacity record");
+    assert!(record.contains("attempt=2 result=failed"), "{record}");
+    assert!(!record.contains("attempt=2 result=completed"), "{record}");
+    assert!(String::from_utf8_lossy(&result.stdout).contains("verdict=FAILED"));
+}
+
+/// # Panics
+/// Panics if an over-budget zero-exit terminal error loses its terminal failure verdict.
+/// ´test:integration:over-budget-zero-exit-terminal-error-is-failed´
+#[test]
+fn over_budget_zero_exit_terminal_error_is_failed() {
+    let harness = Harness::new("terminal-error-budget");
+    let result = output(
+        harness
+            .command()
+            .env("ORACLE_MODE", "zero-terminal-error-delay"),
+        &[
+            OsStr::new("-t"),
+            OsStr::new("1"),
+            OsStr::new("saved message"),
+        ],
+    );
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+    let report = String::from_utf8_lossy(&result.stdout);
+    assert!(report.contains("exit=1"), "{report}");
+    assert!(report.contains("verdict=FAILED"), "{report}");
+}
+
+/// # Panics
 /// Panics only if the launcher option order loses the letter or pointer input.
 /// ´test:integration:launcher-option-order-saves-threadless-and-resumed-letters´
 #[test]
