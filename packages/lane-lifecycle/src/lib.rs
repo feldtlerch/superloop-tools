@@ -201,6 +201,13 @@ static SIGNAL_WATCH: OnceLock<bool> = OnceLock::new();
 /// Backend-specific construction and event interpretation for one lane CLI.
 #[allow(clippy::result_unit_err)]
 pub trait Backend {
+    /// Settle backend-owned step resources while the driver lock is held.
+    fn step_released(&self, _run_dir: &Path) {}
+
+    /// Isolate the child and its descendants in a private process group.
+    fn isolate_process_group(&self) -> bool {
+        false
+    }
     /// Return a backend-owned classed refusal token, if the reason has one.
     fn refusal_token(&self, _reason: &str) -> Option<String> {
         None
@@ -2164,6 +2171,7 @@ fn execute_with_clock(
         if fresh || kind.live() {
             let _ignored = atomic_write(&run_dir.join("run-report.txt"), &report);
         }
+        backend.step_released(&run_dir);
         drop(lock);
         return LaneResult {
             status,
@@ -2179,6 +2187,8 @@ fn execute_with_clock(
             evidence.to_string().as_bytes(),
         )
     {
+        backend.step_released(&run_dir);
+        drop(lock);
         return fallback_result(
             1,
             config.budget,
@@ -2208,6 +2218,7 @@ fn execute_with_clock(
             annotate_refusal(&mut report, &token);
         }
         let _ignored = atomic_write(&run_dir.join("run-report.txt"), &report);
+        backend.step_released(&run_dir);
         drop(lock);
         let diagnostic = reason.as_deref().map_or_else(
             || usage_diagnostic(backend.name()),
@@ -2232,6 +2243,7 @@ fn execute_with_clock(
             &run_text,
         );
         let _ignored = atomic_write(&run_dir.join("run-report.txt"), &report);
+        backend.step_released(&run_dir);
         drop(lock);
         return LaneResult {
             status: 1,
@@ -2424,15 +2436,19 @@ fn execute_with_clock(
         }
         break;
     }
+    // Only this step's region can supply its terminal result or refusal.
     let step_region = step_events(&run_dir, Some(backend));
-    if matches!(&child_result, Ok(ChildResult::Natural(exit)) if exit.success())
+    let zero_exit_terminal_error = if matches!(&child_result, Ok(ChildResult::Natural(exit)) if exit.success())
         && let Some(result) = step_region
             .as_deref()
             .and_then(|events| backend.terminal_result(events))
         && result.is_error()
     {
         child_result = Ok(ChildResult::Terminal(result));
-    }
+        true
+    } else {
+        false
+    };
     if capacity_seen {
         let result = if matches!(&child_result, Ok(ChildResult::Natural(status)) if status.success())
         {
@@ -2477,9 +2493,6 @@ fn execute_with_clock(
         &child_result,
         Ok(ChildResult::Natural(_) | ChildResult::Terminal(_))
     );
-    // Only the step's own region can speak for this step: an earlier step's
-    // refusal is not this one's, and a whole cumulative transcript would
-    // supply one.
     let policy_refusal = (matches!(&child_result, Ok(ChildResult::Natural(exit)) if exit.success())
         || matches!(&child_result, Ok(ChildResult::Terminal(result)) if !result.is_error()))
     .then(|| backend.stream_policy_refusal(&effective, step_region.as_deref().unwrap_or_default()))
@@ -2504,13 +2517,14 @@ fn execute_with_clock(
     });
     let failed_result = matches!(&child_result, Ok(ChildResult::Natural(exit)) if !exit.success())
         || matches!(&child_result, Ok(ChildResult::Terminal(result)) if result.is_error());
-    let rejection = (failed_result && step_attempt_wall(backend, &run_dir).is_none())
-        .then(|| {
-            step_region
-                .as_ref()
-                .and_then(|events| backend.rate_limit_rejection(events))
-        })
-        .flatten();
+    let rejection = (failed_result
+        && (zero_exit_terminal_error || step_attempt_wall(backend, &run_dir).is_none()))
+    .then(|| {
+        step_region
+            .as_ref()
+            .and_then(|events| backend.rate_limit_rejection(events))
+    })
+    .flatten();
     if let Some(rejection) = &rejection {
         let _ignored = atomic_write(
             &run_dir.join(RATE_LIMIT_FILE),
@@ -2584,7 +2598,10 @@ fn execute_with_clock(
     );
     annotate_suspend_resumes(&mut report, suspend_resumes);
     annotate_capacity_attempts(&mut report, capacity_seen, attempts, &capacity_waits);
-    if failed_result && let Some(end) = step_attempt_wall(backend, &run_dir) {
+    if failed_result
+        && !zero_exit_terminal_error
+        && let Some(end) = step_attempt_wall(backend, &run_dir)
+    {
         end.annotate_report(&mut report);
     }
     if let Some(evidence) = &execution_evidence {
@@ -2600,6 +2617,7 @@ fn execute_with_clock(
     if publication.is_ok() {
         let _ignored = lock.record_finished(&run_dir);
     }
+    backend.step_released(&run_dir);
     drop(lock);
     if publication.is_err() {
         let mut failed_report = report_bytes(
@@ -2613,7 +2631,10 @@ fn execute_with_clock(
         );
         annotate_suspend_resumes(&mut failed_report, suspend_resumes);
         annotate_capacity_attempts(&mut failed_report, capacity_seen, attempts, &capacity_waits);
-        if failed_result && let Some(end) = step_attempt_wall(backend, &run_dir) {
+        if failed_result
+            && !zero_exit_terminal_error
+            && let Some(end) = step_attempt_wall(backend, &run_dir)
+        {
             end.annotate_report(&mut failed_report);
         }
         if let Some(evidence) = &execution_evidence {
@@ -4101,6 +4122,10 @@ fn run_child(
     let mut command = backend
         .command(config, run_dir)
         .map_err(|error| format!("command build: {error}"))?;
+    if backend.isolate_process_group() {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
     if backend.boxed_runtime() {
         let attempt_end = run_dir.join(".attempt-end");
         match fs::remove_file(&attempt_end) {
@@ -4123,6 +4148,7 @@ fn run_child(
         .stderr(Stdio::from(diagnostics))
         .spawn()
         .map_err(|error| format!("spawn {program}: {error}"))?;
+    let _group = ChildGroupGuard::new(child.id(), backend.isolate_process_group());
     // The lock has named only this driver until now, and a recovery that finds
     // it dead cannot tell a driver that died before its child from one whose
     // child is still producing. Recording the child makes that difference
@@ -4207,7 +4233,7 @@ fn run_child(
         // An explicit request stops the child. Its own terminal event, if
         // already durable, still determines the result and last message.
         if forwarded_signal().is_some() {
-            let raced = stop_child(&mut child);
+            let raced = stop_child(&mut child, backend.isolate_process_group());
             let context_end = finish_context(
                 backend,
                 run_dir,
@@ -4251,7 +4277,7 @@ fn mailbox_failure_after_poll(
 ) -> String {
     let child_end = if child_finished {
         "already-exited"
-    } else if stop_child(child).is_ok() {
+    } else if stop_child(child, backend.isolate_process_group()).is_ok() {
         "stopped-and-reaped"
     } else {
         "stop-or-reap-failed"
@@ -4306,7 +4332,35 @@ fn finish_context(
 ///
 /// The step is classified by its terminal result when its own region ends in one;
 /// otherwise the waited status supplies the disposition.
-fn stop_child(child: &mut Child) -> Result<Option<ExitStatus>, ()> {
+struct ChildGroupGuard {
+    pid: u32,
+    enabled: bool,
+}
+
+impl ChildGroupGuard {
+    const fn new(pid: u32, enabled: bool) -> Self {
+        Self { pid, enabled }
+    }
+}
+
+impl Drop for ChildGroupGuard {
+    fn drop(&mut self) {
+        if self.enabled {
+            let _ignored = nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(self.pid.cast_signed()),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+    }
+}
+
+fn stop_child(child: &mut Child, isolate_process_group: bool) -> Result<Option<ExitStatus>, ()> {
+    if isolate_process_group {
+        let _ignored = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(child.id().cast_signed()),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
     let kill_sent = child.kill().is_ok();
     let status = child.wait().map_err(|_error| ())?;
     if !kill_sent {
@@ -7126,6 +7180,102 @@ mod tests {
         ] {
             assert_eq!(super::AttemptWall::from_diagnostic(invalid), None);
         }
+    }
+
+    /// # Panics
+    /// Panics if a natural zero exit with a terminal error inherits attempt-wall evidence.
+    /// ´claim:lifecycle:zero-exit-terminal-error-omits-attempt-wall´
+    /// ´test:unit:zero-exit-terminal-error-omits-attempt-wall´
+    #[test]
+    fn zero_exit_terminal_error_omits_attempt_wall() {
+        struct BoxedTerminalBackend;
+        impl Backend for BoxedTerminalBackend {
+            fn name(&self) -> &'static str {
+                "test-lane"
+            }
+            fn program(&self) -> Option<OsString> {
+                None
+            }
+            fn command(&self, _config: &Config, run_dir: &Path) -> Result<Command, String> {
+                let attempt_end = run_dir.join(".attempt-end");
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    fs::write(
+                        attempt_end,
+                        b"attempt-wall wall_seconds=9 bound_seconds=8\n",
+                    )
+                    .expect("synthetic attempt end");
+                });
+                let mut command = Command::new("/usr/bin/sleep");
+                command.arg("1");
+                Ok(command)
+            }
+            fn thread_id(&self, _events: &[u8]) -> Option<String> {
+                None
+            }
+            fn last_message(&self, _events: &[u8]) -> Option<Vec<u8>> {
+                None
+            }
+            fn terminal_result(&self, _events: &[u8]) -> Option<TerminalResult> {
+                Some(TerminalResult::new(true, None))
+            }
+            fn rate_limit_rejection(&self, _events: &[u8]) -> Option<RateLimitRejection> {
+                None
+            }
+            fn rate_limit_state(&self, _events: &[u8]) -> Option<RateLimitState> {
+                None
+            }
+            fn config_dir(&self) -> Option<PathBuf> {
+                None
+            }
+            fn lock_file(&self) -> &'static str {
+                ".test-lane.lock"
+            }
+            fn boxed_runtime(&self) -> bool {
+                true
+            }
+            fn configure_pure(
+                &self,
+                _config: &mut Config,
+                _run_dir: &Path,
+            ) -> Result<(), Option<String>> {
+                Ok(())
+            }
+        }
+        let fixture = FreshRunFixture::new("natural-terminal");
+        let requested = fixture.0.join("requested-dispatch");
+        let config = Config {
+            budget: 60,
+            pool_threshold: DEFAULT_POOL_THRESHOLD,
+            ignore_pool: true,
+            gateway_lane: None,
+            workdir: fixture.0.clone(),
+            sandbox: OsString::from("workspace-write"),
+            model: None,
+            effort: None,
+            name: String::from("dispatch"),
+            session: None,
+            resume_dir: Some(requested.clone()),
+            crash_recovery: None,
+            pure: false,
+            prompt: Prompt::Argument(OsString::from("prompt")),
+            step_letter: None,
+        };
+        let result = super::execute(&BoxedTerminalBackend, &config, b"prompt");
+        assert_eq!(result.status(), 1);
+        assert!(
+            result
+                .report()
+                .windows(b"verdict=FAILED".len())
+                .any(|part| part == b"verdict=FAILED")
+        );
+        assert!(
+            !result
+                .report()
+                .windows(b"cause=attempt-wall".len())
+                .any(|part| part == b"cause=attempt-wall")
+        );
+        assert!(requested.join(".attempt-end").exists());
     }
 
     /// ´claim:lanelifecycle:resume-diagnostics-use-the-backend-binary-name´
