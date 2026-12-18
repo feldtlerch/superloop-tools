@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 
 - Select Claude or Antigravity toggle state explicitly or from unambiguous harness environment markers, and label all toggle results. Compatibility: ambiguous automatic mutation now requires `--harness`; unlabelled toggle output is removed.
+- Use the newest tool result in transcript order when a timer identifier repeats within the `session-core` heartbeat window. Compatibility: an earlier success followed by a later failure or cancellation on the same timer identifier now settles to the later outcome instead of staying armed.
 
 ## [0.23.1] - 2026-12-18
 
