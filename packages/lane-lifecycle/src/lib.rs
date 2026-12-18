@@ -7290,6 +7290,7 @@ mod tests {
     /// Panics if any post-lock exit releases the lock before the backend hook runs.
     /// ´claim:lifecycle:step-release-precedes-lock-removal´
     /// ´test:unit:step-release-precedes-lock-removal´
+    #[allow(clippy::too_many_lines)]
     #[test]
     fn step_release_precedes_lock_removal() {
         use std::cell::Cell;
@@ -7386,7 +7387,17 @@ mod tests {
                     started: std::time::Instant::now(),
                 }
             };
-            let _result = super::execute_with_clock(&backend, &config, b"prompt", &mut clock);
+            let result = super::execute_with_clock(&backend, &config, b"prompt", &mut clock);
+            assert_eq!(result.status(), if case == 2 { 2 } else { 1 });
+            let diagnostic = String::from_utf8_lossy(result.diagnostic().expect("diagnostic"));
+            let expected = match case {
+                0 | 3 => "test-lane: runtime_failure",
+                1 => "test-lane: settings-evidence:",
+                2 => "test-lane: usage_error",
+                4 => "synthetic command refusal",
+                _ => unreachable!(),
+            };
+            assert!(diagnostic.contains(expected), "case {case}: {diagnostic}");
             assert!(backend.observed.get());
             assert_eq!(backend.calls.get(), 1);
             assert!(!requested.join(".test-lane.lock").exists());
@@ -7397,10 +7408,13 @@ mod tests {
     /// Panics if an isolated child leaves a background group member alive or a default child changes the driver's group.
     /// ´claim:lifecycle:private-child-group-ends-with-step´
     /// ´test:unit:private-child-group-ends-with-step´
+    #[allow(clippy::too_many_lines)]
     #[test]
     fn private_child_group_ends_with_step() {
+        use std::os::unix::process::CommandExt as _;
         struct GroupBackend {
             isolated: bool,
+            wait: bool,
         }
         impl Backend for GroupBackend {
             fn name(&self) -> &'static str {
@@ -7411,7 +7425,7 @@ mod tests {
             }
             fn command(&self, _config: &Config, run_dir: &Path) -> Result<Command, String> {
                 let mut command = Command::new("/bin/sh");
-                command.arg("-c").arg("group=$1; marker=$2; child_group=$3; read -r stat < /proc/self/stat; set -- $stat; printf '%s\\n' \"$5\" > \"$group\"; (read -r stat < /proc/self/stat; set -- $stat; printf '%s\\n' \"$5\" > \"$child_group\"; sleep 3; printf marker > \"$marker\") &").arg("sh").arg(run_dir.join("group")).arg(run_dir.join("marker")).arg(run_dir.join("child-group"));
+                command.arg("-c").arg("group=$1; marker=$2; child_group=$3; wait_for_child=$4; read -r stat < /proc/self/stat; set -- $stat; printf '%s\\n' \"$5\" > \"$group\"; (read -r stat < /proc/self/stat; set -- $stat; printf '%s\\n' \"$5\" > \"$child_group\"; sleep 3; printf marker > \"$marker\") & if [ \"$wait_for_child\" = yes ]; then wait; fi").arg("sh").arg(run_dir.join("group")).arg(run_dir.join("marker")).arg(run_dir.join("child-group")).arg(if self.wait { "yes" } else { "no" });
                 Ok(command)
             }
             fn thread_id(&self, _events: &[u8]) -> Option<String> {
@@ -7446,7 +7460,8 @@ mod tests {
                 self.isolated
             }
         }
-        for isolated in [false, true] {
+        let mut group_config = None;
+        for (isolated, wait) in [(false, false), (true, false)] {
             let fixture = FreshRunFixture::new("child-group");
             let requested = fixture.0.join("requested-dispatch");
             let config = Config {
@@ -7466,7 +7481,7 @@ mod tests {
                 prompt: Prompt::Argument(OsString::from("prompt")),
                 step_letter: None,
             };
-            let result = super::execute(&GroupBackend { isolated }, &config, b"prompt");
+            let result = super::execute(&GroupBackend { isolated, wait }, &config, b"prompt");
             assert_eq!(result.status(), 0);
             let group: i32 = fs::read_to_string(requested.join("group"))
                 .expect("group record")
@@ -7488,9 +7503,37 @@ mod tests {
                     .expect("background group number");
                 assert_eq!(child_group, group);
             }
-            std::thread::sleep(std::time::Duration::from_millis(3200));
+            if !isolated {
+                for _ in 0..100 {
+                    if requested.join("marker").exists() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
             assert_eq!(requested.join("marker").exists(), !isolated);
+            group_config = Some(config);
         }
+        let fixture = FreshRunFixture::new("stopped-child-group");
+        let backend = GroupBackend {
+            isolated: true,
+            wait: true,
+        };
+        let mut command = backend
+            .command(&group_config.expect("group config"), &fixture.0)
+            .expect("group command");
+        command.process_group(0);
+        let mut child = command.spawn().expect("group child");
+        for _ in 0..50 {
+            if fixture.0.join("child-group").exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(fixture.0.join("child-group").exists());
+        super::stop_child(&mut child, true).expect("stop group");
+        std::thread::sleep(std::time::Duration::from_millis(3200));
+        assert!(!fixture.0.join("marker").exists());
     }
 
     /// ´claim:lanelifecycle:resume-diagnostics-use-the-backend-binary-name´
