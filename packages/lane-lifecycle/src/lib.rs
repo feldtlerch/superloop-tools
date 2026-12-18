@@ -5463,6 +5463,8 @@ impl Drop for StepLock {
 }
 
 enum Clock {
+    #[cfg(test)]
+    Fail,
     Real {
         started: Instant,
     },
@@ -5558,6 +5560,8 @@ impl Clock {
 
     fn sample(&mut self) -> Result<ClockSample, ()> {
         match self {
+            #[cfg(test)]
+            Self::Fail => Err(()),
             #[cfg(debug_assertions)]
             Self::FixtureFile { path, waited } => fs::read_to_string(path)
                 .ok()
@@ -5596,6 +5600,8 @@ impl Clock {
 
     fn pause(&self) {
         match self {
+            #[cfg(test)]
+            Self::Fail => std::thread::yield_now(),
             Self::Real { .. } => std::thread::sleep(Duration::from_secs(POLL_SECONDS)),
             #[cfg(debug_assertions)]
             Self::Synthetic { .. } | Self::FixtureFile { .. } => std::thread::yield_now(),
@@ -5605,6 +5611,8 @@ impl Clock {
     fn wait(&mut self, seconds: u64) -> Result<u64, String> {
         self.fixture_boundary("capacity-waiting")?;
         Ok(match self {
+            #[cfg(test)]
+            Self::Fail => 0,
             Self::Real { .. } => {
                 let start = Instant::now();
                 let delay = Duration::from_secs(seconds);
@@ -7276,6 +7284,213 @@ mod tests {
                 .any(|part| part == b"cause=attempt-wall")
         );
         assert!(requested.join(".attempt-end").exists());
+    }
+
+    /// # Panics
+    /// Panics if any post-lock exit releases the lock before the backend hook runs.
+    /// ´claim:lifecycle:step-release-precedes-lock-removal´
+    /// ´test:unit:step-release-precedes-lock-removal´
+    #[test]
+    fn step_release_precedes_lock_removal() {
+        use std::cell::Cell;
+        struct HookBackend {
+            observed: Cell<bool>,
+            calls: Cell<usize>,
+            case: u8,
+            run_dir: PathBuf,
+        }
+        impl Backend for HookBackend {
+            fn name(&self) -> &'static str {
+                "test-lane"
+            }
+            fn program(&self) -> Option<OsString> {
+                None
+            }
+            fn command(&self, _config: &Config, _run_dir: &Path) -> Result<Command, String> {
+                Err("synthetic command refusal".into())
+            }
+            fn thread_id(&self, _events: &[u8]) -> Option<String> {
+                None
+            }
+            fn last_message(&self, _events: &[u8]) -> Option<Vec<u8>> {
+                None
+            }
+            fn terminal_result(&self, _events: &[u8]) -> Option<TerminalResult> {
+                None
+            }
+            fn rate_limit_rejection(&self, _events: &[u8]) -> Option<RateLimitRejection> {
+                None
+            }
+            fn rate_limit_state(&self, _events: &[u8]) -> Option<RateLimitState> {
+                None
+            }
+            fn config_dir(&self) -> Option<PathBuf> {
+                None
+            }
+            fn execution_evidence(&self) -> Result<Option<serde_json::Value>, String> {
+                Ok((self.case == 1).then(|| serde_json::json!({})))
+            }
+            fn lock_file(&self) -> &'static str {
+                let blocking = match self.case {
+                    0 => Some("brief.txt"),
+                    1 => Some("backend-settings.json"),
+                    _ => None,
+                };
+                if let Some(name) = blocking {
+                    fs::create_dir_all(self.run_dir.join(name)).expect("blocking directory");
+                }
+                ".test-lane.lock"
+            }
+            fn configure_pure(
+                &self,
+                _config: &mut Config,
+                _run_dir: &Path,
+            ) -> Result<(), Option<String>> {
+                if self.case == 2 { Err(None) } else { Ok(()) }
+            }
+            fn step_released(&self, run_dir: &Path) {
+                self.calls.set(self.calls.get() + 1);
+                self.observed.set(run_dir.join(self.lock_file()).exists());
+            }
+        }
+        for case in 0..5 {
+            let fixture = FreshRunFixture::new("hook-order");
+            let requested = fixture.0.join("requested-dispatch");
+            let config = Config {
+                budget: 60,
+                pool_threshold: DEFAULT_POOL_THRESHOLD,
+                ignore_pool: true,
+                gateway_lane: None,
+                workdir: fixture.0.clone(),
+                sandbox: OsString::from("workspace-write"),
+                model: None,
+                effort: None,
+                name: String::from("dispatch"),
+                session: None,
+                resume_dir: Some(requested.clone()),
+                crash_recovery: None,
+                pure: case == 2,
+                prompt: Prompt::Argument(OsString::from("prompt")),
+                step_letter: None,
+            };
+            let backend = HookBackend {
+                observed: Cell::new(false),
+                calls: Cell::new(0),
+                case,
+                run_dir: requested.clone(),
+            };
+            let mut clock = if case == 3 {
+                super::Clock::Fail
+            } else {
+                super::Clock::Real {
+                    started: std::time::Instant::now(),
+                }
+            };
+            let _result = super::execute_with_clock(&backend, &config, b"prompt", &mut clock);
+            assert!(backend.observed.get());
+            assert_eq!(backend.calls.get(), 1);
+            assert!(!requested.join(".test-lane.lock").exists());
+        }
+    }
+
+    /// # Panics
+    /// Panics if an isolated child leaves a background group member alive or a default child changes the driver's group.
+    /// ´claim:lifecycle:private-child-group-ends-with-step´
+    /// ´test:unit:private-child-group-ends-with-step´
+    #[test]
+    fn private_child_group_ends_with_step() {
+        struct GroupBackend {
+            isolated: bool,
+        }
+        impl Backend for GroupBackend {
+            fn name(&self) -> &'static str {
+                "test-lane"
+            }
+            fn program(&self) -> Option<OsString> {
+                None
+            }
+            fn command(&self, _config: &Config, run_dir: &Path) -> Result<Command, String> {
+                let mut command = Command::new("/bin/sh");
+                command.arg("-c").arg("group=$1; marker=$2; child_group=$3; read -r stat < /proc/self/stat; set -- $stat; printf '%s\\n' \"$5\" > \"$group\"; (read -r stat < /proc/self/stat; set -- $stat; printf '%s\\n' \"$5\" > \"$child_group\"; sleep 3; printf marker > \"$marker\") &").arg("sh").arg(run_dir.join("group")).arg(run_dir.join("marker")).arg(run_dir.join("child-group"));
+                Ok(command)
+            }
+            fn thread_id(&self, _events: &[u8]) -> Option<String> {
+                None
+            }
+            fn last_message(&self, _events: &[u8]) -> Option<Vec<u8>> {
+                None
+            }
+            fn terminal_result(&self, _events: &[u8]) -> Option<TerminalResult> {
+                None
+            }
+            fn rate_limit_rejection(&self, _events: &[u8]) -> Option<RateLimitRejection> {
+                None
+            }
+            fn rate_limit_state(&self, _events: &[u8]) -> Option<RateLimitState> {
+                None
+            }
+            fn config_dir(&self) -> Option<PathBuf> {
+                None
+            }
+            fn lock_file(&self) -> &'static str {
+                ".test-lane.lock"
+            }
+            fn configure_pure(
+                &self,
+                _config: &mut Config,
+                _run_dir: &Path,
+            ) -> Result<(), Option<String>> {
+                Ok(())
+            }
+            fn isolate_process_group(&self) -> bool {
+                self.isolated
+            }
+        }
+        for isolated in [false, true] {
+            let fixture = FreshRunFixture::new("child-group");
+            let requested = fixture.0.join("requested-dispatch");
+            let config = Config {
+                budget: 60,
+                pool_threshold: DEFAULT_POOL_THRESHOLD,
+                ignore_pool: true,
+                gateway_lane: None,
+                workdir: fixture.0.clone(),
+                sandbox: OsString::from("workspace-write"),
+                model: None,
+                effort: None,
+                name: String::from("dispatch"),
+                session: None,
+                resume_dir: Some(requested.clone()),
+                crash_recovery: None,
+                pure: false,
+                prompt: Prompt::Argument(OsString::from("prompt")),
+                step_letter: None,
+            };
+            let result = super::execute(&GroupBackend { isolated }, &config, b"prompt");
+            assert_eq!(result.status(), 0);
+            let group: i32 = fs::read_to_string(requested.join("group"))
+                .expect("group record")
+                .trim()
+                .parse()
+                .expect("group number");
+            assert_eq!(group == nix::unistd::getpgrp().as_raw(), !isolated);
+            for _ in 0..50 {
+                if requested.join("child-group").exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            if requested.join("child-group").exists() || !isolated {
+                let child_group: i32 = fs::read_to_string(requested.join("child-group"))
+                    .expect("background group record")
+                    .trim()
+                    .parse()
+                    .expect("background group number");
+                assert_eq!(child_group, group);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(3200));
+            assert_eq!(requested.join("marker").exists(), !isolated);
+        }
     }
 
     /// ´claim:lanelifecycle:resume-diagnostics-use-the-backend-binary-name´
