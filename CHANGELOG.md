@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Add a private Antigravity Stop and PreToolUse scheduler guard using the shared session graph. Compatibility: registration is separate from installation; Antigravity decisions use camelCase protojson at exit zero.
+
+### Changed
+
+- Select Claude or Antigravity toggle state explicitly or from unambiguous harness environment markers, and label all toggle results. Compatibility: ambiguous automatic mutation now requires `--harness`; unlabelled toggle output is removed.
+
 ## [0.23.1] - 2026-12-18
 
 ### Fixed
